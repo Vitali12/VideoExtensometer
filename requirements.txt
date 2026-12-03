@@ -1,0 +1,5 @@
+opencv-python>=4.8
+numpy>=1.24
+matplotlib>=3.7
+PySide6>=6.5
+# Для сборки автономного exe дополнительно: pip install pyinstaller

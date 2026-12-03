@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Сборка exe (артефакты, не исходники)
+build/
+dist/
+
+# Архивы и разрезанные части (релизные артефакты)
+*.zip
+*.zip.part*
+
+# Локальные настройки, результаты и реальные данные
+gui_settings.json
+demo_out/
+demo_speckle_out/
+gui_worker_test/
+real_tests/
+extensometer_results/

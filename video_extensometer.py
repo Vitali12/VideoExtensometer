@@ -275,8 +275,440 @@ def plot_strain(rows, path, title=""):
     plt.close(fig)
 
 
-def read_force_csv(path, fps, force_dt=0.01):
-    """CSV с колонками время/сила.
+def _num_or_none(s):
+    """Число из ячейки (точка или запятая, неразрывные пробелы) или None."""
+    try:
+        return float(str(s).replace(",", ".").replace("\u00a0", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _col_letter(idx):
+    """0-based индекс колонки -> буква Excel (0 -> A, 7 -> H)."""
+    s = ""
+    idx += 1
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def _grid_from_text(path):
+    """Сетка строк текстового CSV/TXT: декодирование + выбор разделителя."""
+    raw = open(path, "rb").read()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw.decode("utf-8-sig")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1251")
+    head = next((ln for ln in text.splitlines() if ln.strip()), "")
+    if ";" in head:
+        delim = ";"
+    elif "\t" in head:
+        delim = "\t"
+    else:
+        delim = ","
+    rows = [[c.strip() for c in row]
+            for row in csv.reader(text.splitlines(), delimiter=delim)]
+    return [r for r in rows if any(c for c in r)]
+
+
+def _grid_from_xlsx(path):
+    """Сетка строк первого листа .xlsx/.xlsm стандартной библиотекой
+    (zipfile + ElementTree) — внешние зависимости не нужны."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+    NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    NS_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    NS_PKG = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        sys.exit("Не удалось открыть Excel-файл силы: %s" % path)
+    with z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(NS + "si"):
+                shared.append("".join(t.text or "" for t in si.iter(NS + "t")))
+        try:
+            wb = ET.fromstring(z.read("xl/workbook.xml"))
+        except KeyError:
+            sys.exit("В Excel-файле силы нет xl/workbook.xml: %s" % path)
+        sheets = wb.find(NS + "sheets")
+        if sheets is None or len(sheets) == 0:
+            sys.exit("В Excel-файле силы нет листов: %s" % path)
+        first = sheets[0]
+        rid = first.attrib.get(NS_REL + "id", "")
+        target = None
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        for rel in rels.findall(NS_PKG + "Relationship"):
+            if rel.attrib.get("Id") == rid:
+                target = rel.attrib.get("Target", "")
+                break
+        if not target:
+            sys.exit("В Excel-файле силы не найден первый лист: %s" % path)
+        target = target.lstrip("/")
+        if not target.startswith("xl/"):
+            target = "xl/" + target
+        try:
+            sroot = ET.fromstring(z.read(target))
+        except KeyError:
+            sys.exit("В Excel-файле силы нет файла листа %s: %s" % (target, path))
+        cells = {}
+        maxr = maxc = -1
+        for c in sroot.iter(NS + "c"):
+            ref = c.attrib.get("r", "")
+            letters = []
+            for ch in ref:
+                if ch.isalpha():
+                    letters.append(ch)
+                else:
+                    break
+            if not letters:
+                continue
+            ci = 0
+            for ch in "".join(letters):
+                ci = ci * 26 + (ord(ch.upper()) - 64)
+            ci -= 1
+            digits = "".join(ch for ch in ref if ch.isdigit())
+            ri = (int(digits) - 1) if digits else -1
+            if ri < 0 or ci < 0 or ci > 63 or ri > 200000:
+                continue
+            t = c.attrib.get("t")
+            if t == "inlineStr":
+                is_ = c.find(NS + "is")
+                val = "".join(x.text or "" for x in is_.iter(NS + "t")) if is_ is not None else ""
+            else:
+                v = c.find(NS + "v")
+                if v is None:
+                    val = ""
+                elif t == "s":
+                    try:
+                        val = shared[int(v.text)]
+                    except (ValueError, IndexError):
+                        val = ""
+                else:
+                    val = v.text or ""
+            if val != "":
+                cells[(ri, ci)] = val
+                maxr = max(maxr, ri)
+                maxc = max(maxc, ci)
+        if maxr < 0:
+            return []
+        return [[cells.get((r, c), "") for c in range(maxc + 1)]
+                for r in range(maxr + 1)]
+
+
+def _load_force_grid(path):
+    """Сетка строк файла силы: .xlsx/.xlsm или текстовый CSV/TXT."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        return _grid_from_xlsx(path)
+    if ext == ".xls":
+        sys.exit("Старый формат .xls не поддерживается — пересохраните как .xlsx или CSV.")
+    return _grid_from_text(path)
+
+
+def _looks_time(cell):
+    c = str(cell).lower().strip()
+    if not c:
+        return False
+    return (("врем" in c) or ("time" in c) or ("кадр" in c) or ("frame" in c)
+            or c.startswith("t") or c in ("t,с", "t_с", "t,c", "t_c", "t (с)", "t (s)"))
+
+
+def _looks_force(cell):
+    c = str(cell).lower().strip()
+    if not c:
+        return False
+    return (("force" in c) or ("сила" in c) or ("нагруз" in c)
+            or c in ("p", "f", "н", "p,н", "f,н", "p,n", "f,n", "p (н)", "f (n)"))
+
+
+def _series_label(grid, header_row, c0, c1, pos):
+    """Подпись серии: ближайшие сверху номер/текст в полосе колонок серии.
+    Номер 0..99 -> «Образец N»; иначе текст; иначе «Серия k (колонка X)»."""
+    text_lbl = None
+    num_lbl = None
+    for r in range(header_row - 1, max(-1, header_row - 9), -1):
+        if r >= len(grid):
+            continue
+        for c in range(c0, min(c1 + 1, len(grid[r]))):
+            s = str(grid[r][c]).strip()
+            if not s:
+                continue
+            v = _num_or_none(s)
+            if v is not None:
+                if num_lbl is None and float(v).is_integer() and 0 <= v <= 99:
+                    num_lbl = int(v)
+            elif text_lbl is None and any(ch.isalpha() for ch in s) and not _is_header_word(s):
+                text_lbl = s[:40]
+        if text_lbl is not None:
+            break
+    if num_lbl is not None:
+        return "Образец %d" % num_lbl
+    if text_lbl:
+        return text_lbl
+    return "Серия %d (колонка %s)" % (pos + 1, _col_letter(c1))
+
+
+def _find_number_row(grid, header_row, strips):
+    """Строка с номерами образцов: в полосе каждой серии — одно целое 0..99,
+    числа по сериям различны и идут подряд (0,1,2,3,4 или 1,2,3,4)."""
+    for r in range(header_row - 1, max(-1, header_row - 9), -1):
+        if r >= len(grid):
+            continue
+        vals = []
+        ok = True
+        for (c0, c1) in strips:
+            vs = []
+            for c in range(c0, min(c1 + 1, len(grid[r]))):
+                v = _num_or_none(grid[r][c])
+                if v is not None and float(v).is_integer() and 0 <= v <= 99:
+                    vs.append(int(v))
+            if not vs or len(set(vs)) != 1:
+                ok = False
+                break
+            vals.append(vs[0])
+        if ok and len(set(vals)) == len(vals) and max(vals) - min(vals) == len(vals) - 1:
+            return vals
+    return None
+
+
+_UNIT_WORDS = {"с", "сек", "мм", "см", "м", "н", "кн", "кн/н", "н/мм", "мпa", "мпа", "%", "сек.", "deg", "град"}
+_HEADER_WORDS = {"ход", "stroke", "disp", "displacement", "перемещение", "перем", "displ."}
+
+
+def _is_header_word(s):
+    c = str(s).lower().strip().rstrip(",.")
+    return c in _HEADER_WORDS or c.startswith("ход")
+
+
+def _common_text_row(grid, r, strips):
+    """Общий текст для всех серий в строке r (например материал).
+    Единицы, слова время/сила/ход и пустые ячейки игнорируются; у части
+    серий текст может отсутствовать (как у первой тройки колонок)."""
+    texts = []
+    for (c0, c1) in strips:
+        ts = []
+        for c in range(c0, min(c1 + 1, len(grid[r]))):
+            s = str(grid[r][c]).strip()
+            if s and any(ch.isalpha() for ch in s):
+                if _looks_time(s) or _looks_force(s) or _is_header_word(s):
+                    continue
+                if s.lower().strip(".") in _UNIT_WORDS:
+                    continue
+                ts.append(s)
+        texts.append(ts[0] if ts else "")
+    nonempty = [t for t in texts if t]
+    if nonempty and len(set(nonempty)) == 1:
+        return nonempty[0][:40]
+    return None
+
+
+def _series_label_vertical(grid, header_row, pos):
+    """Подпись вертикальной серии: текстовая ячейка непосредственно над
+    повторяющейся шапкой (например «Образец 2»)."""
+    for r in range(header_row - 1, max(-1, header_row - 5), -1):
+        if r >= len(grid):
+            continue
+        for c in range(min(len(grid[r]), 4)):
+            s = str(grid[r][c]).strip()
+            if s and any(ch.isalpha() for ch in s):
+                if _looks_time(s) or _looks_force(s):
+                    continue
+                return s[:40]
+    return "Серия %d" % (pos + 1)
+
+
+def _find_series_groups(grid):
+    """Найти серии «Время/Сила» в файле силы.
+
+    Раскладки: несколько образцов РЯДОМ (триплеты/пары колонок с шапкой,
+    как в выгрузках пресса), серии ДРУГ ПОД ДРУГОМ с повторяющимися
+    заголовками, одна серия с заголовком. Возвращает список dict
+    (label, header_row, end_row, t_col, f_col, has_time)."""
+    nrow = len(grid)
+    if nrow == 0:
+        return []
+    ncol = max(len(r) for r in grid)
+    if ncol == 0:
+        return []
+
+    def counts(r):
+        tc = fc = 0
+        tcols, fcols = [], []
+        for c, cell in enumerate(grid[r]):
+            if _looks_time(cell):
+                tc += 1
+                tcols.append(c)
+            elif _looks_force(cell):
+                fc += 1
+                fcols.append(c)
+        return tc, fc, tcols, fcols
+
+    # 1) горизонтальная раскладка: одна строка шапки с >= 2 «Время» и >= 2 «Сила»
+    best = None
+    for r in range(min(nrow, 80)):
+        tc, fc, tcols, fcols = counts(r)
+        if tc >= 2 and fc >= 2:
+            if best is None or (tc + fc) > best[1]:
+                best = (r, tc + fc, tcols, fcols)
+    if best:
+        r, _, tcols, fcols = best
+        # полосы серий: от колонки «Время» серии до колонки «Время» следующей
+        strips = []
+        for i, tc_ in enumerate(tcols):
+            nxt = tcols[i + 1] if i + 1 < len(tcols) else ncol
+            fc_ = next((f for f in fcols if f > tc_ and f < nxt), None)
+            if fc_ is not None and fc_ - tc_ <= 2:
+                strips.append((tc_, max(fc_, min(nxt - 1, tc_ + 3))))
+        nums = _find_number_row(grid, r, strips) if len(strips) >= 2 else None
+        mat = None
+        if nums:
+            for rr in range(r - 1, max(-1, r - 10), -1):
+                if rr >= len(grid):
+                    continue
+                mat = _common_text_row(grid, rr, strips)
+                if mat:
+                    break
+        groups = []
+        for i, (tc_, fc_) in enumerate([(s[0], next(f for f in fcols if f > s[0] and f < (tcols[i + 1] if i + 1 < len(tcols) else ncol)))
+                                         for s in strips]):
+            if nums is not None:
+                lbl = ("%s — образец %d" % (mat, nums[i])) if mat else ("Образец %d" % nums[i])
+            else:
+                lbl = _series_label(grid, r, tc_, fc_, i)
+            groups.append({"label": lbl,
+                           "header_row": r, "end_row": nrow,
+                           "t_col": tc_, "f_col": fc_, "has_time": True})
+        return groups
+
+    # 2) вертикальная раскладка: повторяющиеся шапки «Время/Сила»
+    hdr_rows = []
+    for r in range(min(nrow, 400)):
+        tc, fc, tcols, fcols = counts(r)
+        if tc == 1 and fc == 1:
+            hdr_rows.append((r, tcols[0], fcols[0]))
+    if len(hdr_rows) >= 2:
+        t_set = {t for _, t, _ in hdr_rows}
+        f_set = {f for _, _, f in hdr_rows}
+        if len(t_set) == 1 and len(f_set) == 1:
+            groups = []
+            for i, (r, tc_, fc_) in enumerate(hdr_rows):
+                end = hdr_rows[i + 1][0] if i + 1 < len(hdr_rows) else nrow
+                groups.append({"label": _series_label_vertical(grid, r, len(groups)),
+                               "header_row": r, "end_row": end,
+                               "t_col": tc_, "f_col": fc_, "has_time": True})
+            return groups
+
+    # 3) одиночная шапка
+    for r in range(min(nrow, 80)):
+        tc, fc, tcols, fcols = counts(r)
+        if tc >= 1 and fc >= 1:
+            return [{"label": _series_label(grid, r, tcols[0], fcols[0], 0),
+                     "header_row": r, "end_row": nrow,
+                     "t_col": tcols[0], "f_col": fcols[0], "has_time": True}]
+        if tc == 0 and fc >= 1:
+            return [{"label": _series_label(grid, r, fcols[0], fcols[0], 0),
+                     "header_row": r, "end_row": nrow,
+                     "t_col": None, "f_col": fcols[0], "has_time": False}]
+    return []
+
+
+def _extract_series(grid, g, force_dt=0.01):
+    """Данные одной серии: (times, forces) — массивы numpy, либо None."""
+    times, forces = [], []
+    fc = g["f_col"]
+    tc = g["t_col"] if g["has_time"] else None
+    for r in grid[g["header_row"] + 1: g["end_row"]]:
+        f = _num_or_none(r[fc]) if fc < len(r) else None
+        if f is None:
+            continue
+        t = None
+        if tc is not None and tc < len(r):
+            t = _num_or_none(r[tc])
+        if t is None:
+            t = len(times) * force_dt
+        times.append(t)
+        forces.append(f)
+    if len(times) < 2:
+        return None
+    times = np.asarray(times, dtype=float)
+    forces = np.asarray(forces, dtype=float)
+    order = np.argsort(times)
+    return times[order], forces[order]
+
+
+def list_specimens(path, force_dt=0.01):
+    """Список серий (образцов) в файле силы.
+
+    Файл силы может содержать данные серии испытаний: несколько образцов
+    рядом (например триплеты «Время/Сила/Ход» с номерами образцов в шапке)
+    или друг под другом. Возвращает список dict:
+      index, label, n_points, t_min, t_max, f_min, f_max, t_peak, f_peak.
+    Пустой список — нестандартный одиночный файл (читается прежним кодом)."""
+    grid = _load_force_grid(path)
+    out = []
+    for g in _find_series_groups(grid):
+        res = _extract_series(grid, g, force_dt)
+        if res is None:
+            continue
+        t, f = res
+        ipk = int(np.argmax(f))
+        out.append({"index": len(out), "label": g["label"], "t_col": g["t_col"],
+                    "f_col": g["f_col"], "header_row": g["header_row"],
+                    "has_time": g["has_time"], "n_points": int(t.size),
+                    "t_min": float(t[0]), "t_max": float(t[-1]),
+                    "f_min": float(f.min()), "f_max": float(f.max()),
+                    "t_peak": float(t[ipk]), "f_peak": float(f[ipk])})
+    return out
+
+
+def read_force_csv(path, fps, force_dt=0.01, specimen=None):
+    """CSV/Excel с колонками время/сила.
+
+    Понимает: кодировки utf-8 / cp1251 / utf-16; разделители ; , таб;
+    десятичную запятую; русские и английские заголовки (Время/Сила,
+    time_s/force_N); файлы без заголовка (тогда столбцы 0/1);
+    Excel-файлы .xlsx/.xlsm (первый лист).
+    Если колонки времени нет (например только «Сила») — время
+    восстанавливается по шагу force_dt (по умолчанию 0,01 с = 100 Гц).
+
+    specimen: номер серии/образца в файле с несколькими записями
+        (список серий — list_specimens()). None — одиночная серия;
+        в многосерийном файле без указания образца будет ошибка
+        с перечнем найденных серий.
+    """
+    grid = _load_force_grid(path)
+    series = []
+    for g in _find_series_groups(grid):
+        res = _extract_series(grid, g, force_dt)
+        if res is not None:
+            series.append((g, res))
+    if not series:
+        # нестандартный файл без узнаваемых шапок — прежние эвристики
+        return _read_force_csv_text_legacy(path, fps, force_dt)
+    names = "; ".join("%d) %s" % (i + 1, g["label"]) for i, (g, _) in enumerate(series))
+    if specimen is None:
+        if len(series) == 1:
+            return series[0][1]
+        sys.exit("В файле силы %d серий (образцов): %s. Укажите нужный образец: "
+                 "в GUI — список «Образец из файла силы», в CLI — --specimen N "
+                 "(нумерация с 0)." % (len(series), names))
+    if not (0 <= specimen < len(series)):
+        sys.exit("Образец с номером %s не найден: в файле %d серий: %s "
+                 "(нумерация с 0)." % (specimen, len(series), names))
+    return series[specimen][1]
+
+
+def _read_force_csv_text_legacy(path, fps, force_dt=0.01):
+    """CSV с колонками время/сила (эвристики для нестандартных файлов).
 
     Понимает: кодировки utf-8 / cp1251 / utf-16; разделители ; , таб;
     десятичную запятую; русские и английские заголовки (Время/Сила,
@@ -384,10 +816,11 @@ def read_force_csv(path, fps, force_dt=0.01):
     return times[order], forces[order]
 
 
-def stress_from_force(rows, force_csv, area_mm2, fps, t_offset=0.0, force_dt=0.01):
+def stress_from_force(rows, force_csv, area_mm2, fps, t_offset=0.0, force_dt=0.01,
+                      specimen=None):
     """Синхронизация силы с кадрами: напряжение (МПа) на каждый кадр.
     t_offset: t_маш = t_видео + t_offset. force_dt — шаг для файлов без времени."""
-    ft, ff = read_force_csv(force_csv, fps, force_dt=force_dt)
+    ft, ff = read_force_csv(force_csv, fps, force_dt=force_dt, specimen=specimen)
     t = np.asarray([r["time_s"] for r in rows]) + t_offset
     force = np.interp(t, ft, ff, left=np.nan, right=np.nan)
     return force / area_mm2  # Н / мм² = МПа
@@ -395,7 +828,7 @@ def stress_from_force(rows, force_csv, area_mm2, fps, t_offset=0.0, force_dt=0.0
 
 def compute_modulus(rows, force_csv, area_mm2, fit_min, fit_max, fps, out_prefix,
                     eps_key="eps", eps_sign=1.0, fit_stress=None, stress=None,
-                    title=None, t_offset=0.0, force_dt=0.01):
+                    title=None, t_offset=0.0, force_dt=0.01, specimen=None):
     """Линейная регрессия напряжение—деформация на выбранном окне -> E (МПа).
 
     fit_stress=(f1, f2): окно задаётся долями от максимального напряжения —
@@ -408,7 +841,8 @@ def compute_modulus(rows, force_csv, area_mm2, fit_min, fit_max, fps, out_prefix
         if not force_csv:
             sys.exit("Нужен файл силы (--force) или готовый массив напряжений.")
         stress = stress_from_force(rows, force_csv, area_mm2, fps,
-                                   t_offset=t_offset, force_dt=force_dt)
+                                   t_offset=t_offset, force_dt=force_dt,
+                                   specimen=specimen)
     e = eps_sign * np.asarray([r[eps_key] for r in rows])
     stress = np.asarray(stress, dtype=float)
     smax = float(np.nanmax(stress))
@@ -878,6 +1312,29 @@ def make_report(summary_path, out_path, obj_name="", material="",
 
 # ------------------------------ подкоманды ---------------------------------
 
+def cmd_specimens(args):
+    """Показать серии (образцы), найденные в файле силы, с диапазонами и пиками."""
+    if not os.path.exists(args.file):
+        sys.exit("Файл не найден: %s" % args.file)
+    items = list_specimens(args.file, force_dt=args.force_dt)
+    if not items:
+        print("Серии с заголовками «Время/Сила» не найдены — файл будет читаться "
+              "как одиночная запись (стандартные эвристики time_s,force_N).")
+        return
+    print("Файл: %s" % args.file)
+    print("Найдено серий (образцов): %d" % len(items))
+    print("%-4s %-28s %-9s %-13s %-13s %-11s %-11s" %
+          ("№", "подпись", "точек", "t, с", "F макс, Н", "пик t, с", "колонки"))
+    for it in items:
+        cols = (("%s" % _col_letter(it["t_col"]) if it["has_time"] else "—") + "/"
+                + _col_letter(it["f_col"]))
+        print("%-4d %-28s %-9d %-13.2f %-13.1f %-11.2f %-11s" %
+              (it["index"], it["label"][:28], it["n_points"],
+               it["t_min"], it["f_max"], it["t_peak"], cols))
+    print("\nИспользование: в GUI выберите образец в списке «Образец из файла силы»; "
+          "в CLI добавьте --specimen N (нумерация с 0).")
+
+
 def cmd_setup(args):
     cap = cv2.VideoCapture(args.video)
     ok, frame = cap.read()
@@ -980,7 +1437,8 @@ def cmd_run(args):
         fit = compute_modulus(rows, args.force, args.area_mm2,
                               args.fit_min, args.fit_max, fps, prefix,
                               fit_stress=args.fit_stress,
-                              t_offset=-float(getattr(args, "sync", 0.0)))
+                              t_offset=-float(getattr(args, "sync", 0.0)),
+                              specimen=getattr(args, "specimen", None))
         summary["modulus"] = fit
         print("Модуль Юнга (окно: %s): E = %.1f МПа = %.3f ГПа; "
               "R² = %.5f; точек: %d"
@@ -1140,7 +1598,8 @@ def cmd_speckle(args):
         if not args.area_mm2:
             sys.exit("Для напряжений укажите площадь сечения: --area-mm2")
         stress = stress_from_force(rows, args.force, args.area_mm2, fps,
-                                   t_offset=-float(getattr(args, "sync", 0.0)))
+                                   t_offset=-float(getattr(args, "sync", 0.0)),
+                                   specimen=getattr(args, "specimen", None))
         fit = compute_modulus(rows, None, args.area_mm2, args.fit_min, args.fit_max,
                               fps, prefix, eps_key="eps_yy", eps_sign=-1.0,
                               fit_stress=args.fit_stress, stress=stress)
@@ -1294,6 +1753,13 @@ def main():
     pds.add_argument("dir", nargs="?", default="demo_speckle_out", help="папка результатов")
     pds.set_defaults(func=cmd_demo_speckle)
 
+    psp = sub.add_parser("specimens",
+                         help="показать список образцов/серий в файле силы (xlsx/csv)")
+    psp.add_argument("file", help="файл силы (.xlsx/.xlsm/.csv/.txt)")
+    psp.add_argument("--force-dt", type=float, default=0.01,
+                     help="шаг времени, с, для файлов без колонки времени (0.01 = 100 Гц)")
+    psp.set_defaults(func=cmd_specimens)
+
     ps = sub.add_parser("setup", help="интерактивно выделить две метки, сохранить config")
     ps.add_argument("video", help="путь к видео (mp4/avi/mov...)")
     ps.add_argument("--config", default="config.json", help="куда сохранить конфиг")
@@ -1314,6 +1780,8 @@ def main():
                     help="реальная база между метками, мм (для масштаба мм/px)")
     pr.add_argument("--mm-per-px", type=float, default=None, help="масштаб напрямую")
     pr.add_argument("--force", default=None, help="CSV силы: time_s,force_N (или frame,force_N)")
+    pr.add_argument("--specimen", type=int, default=None,
+                    help="номер образца/серии в файле силы, 0..N-1 (если в файле несколько записей; список: python video_extensometer.py specimens FILE)")
     pr.add_argument("--area-mm2", type=float, default=None, help="площадь сечения, мм²")
     pr.add_argument("--fit-min", type=float, default=0.0005,
                     help="низ окна деформаций для регрессии (доли ед.)")
@@ -1343,6 +1811,8 @@ def main():
     psk.add_argument("--mm-per-px", type=float, default=None,
                      help="масштаб для отчёта размера зоны, мм/px")
     psk.add_argument("--force", default=None, help="CSV силы: time_s,force_N (или frame,force_N)")
+    psk.add_argument("--specimen", type=int, default=None,
+                     help="номер образца/серии в файле силы, 0..N-1")
     psk.add_argument("--area-mm2", type=float, default=None, help="площадь сечения, мм²")
     psk.add_argument("--fit-min", type=float, default=0.0005, help="низ окна деформаций (доли ед.)")
     psk.add_argument("--fit-max", type=float, default=0.003, help="верх окна деформаций (доли ед.)")

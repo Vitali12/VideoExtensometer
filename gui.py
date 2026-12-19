@@ -26,9 +26,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cv2
 from PySide6.QtCore import Qt, QRect, QThread, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
-                               QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QMainWindow, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+                               QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton,
                                QRadioButton, QVBoxLayout, QWidget)
 
@@ -105,6 +105,16 @@ R² падает); слишком низко — заметнее шумы да�
 Тогда сила привяжется к кадрам правильно (разница 2–3 с некритична, но лучше
 указать). Поля «Обрабатывать видео, с» позволяют пропустить служебную
 карточку в начале и мусор в конце, не редактируя ролик.
+
+ОБРАЗЕЦ ИЗ ФАЙЛА СИЛЫ
+Если файл силы содержит несколько записей — серию образцов рядом
+(триплеты «Время/Сила/Ход» с номерами, как в выгрузках пресса) или друг
+под другом с повторяющимися заголовками — после выбора файла появится
+список «Образец из файла силы» с найденными записями (подпись, число точек,
+пик силы). Выберите тот образец, который снят на видео: расчёт (σ(t), E, ν)
+будет выполнен именно по его данным. Список читается и для CSV/TXT, и для
+Excel (.xlsx/.xlsm); работает и в CLI: --specimen N (нумерация с 0),
+показ всех серий: python video_extensometer.py specimens ФАЙЛ.
 """
 
 
@@ -257,7 +267,8 @@ class Worker(QThread):
             fit = None
             if p["force"]:
                 stress = ve.stress_from_force(rows, p["force"], p["area"], fps,
-                                              t_offset=-p["sync"])
+                                              t_offset=-p["sync"],
+                                              specimen=p.get("specimen"))
                 fit = ve.compute_modulus(rows, None, p["area"], p["fit_min"], p["fit_max"],
                                          fps, prefix, eps_key="eps_yy", eps_sign=-1.0,
                                          fit_stress=p["fit_stress"], stress=stress,
@@ -277,6 +288,8 @@ class Worker(QThread):
                 ve.write_summary(prefix + "_summary.json",
                                  {"video": p["video"], "zone": p["zone"],
                                   "n_frames": len(rows), "fps": fps,
+                                  "force_file": os.path.basename(p["force"]),
+                                  "force_specimen": p.get("specimen_label"),
                                   "results_csv": csv_path, "modulus": fit})
             except Exception:
                 pass
@@ -297,7 +310,8 @@ class Worker(QThread):
                 fit = ve.compute_modulus(rows, p["force"], p["area"], p["fit_min"],
                                          p["fit_max"], fps, prefix,
                                          fit_stress=p["fit_stress"],
-                                         t_offset=-p["sync"])
+                                         t_offset=-p["sync"],
+                                         specimen=p.get("specimen"))
                 print("Модуль Юнга (окно: %s):" % fit["window"])
                 print("  E = %.1f МПа = %.3f ГПа;  R² = %.5f; точек: %d"
                       % (fit["E_MPa"], fit["E_GPa"], fit["R2"], fit["n_points"]))
@@ -316,6 +330,8 @@ class MainWindow(QMainWindow):
         self.resize(1160, 950)
         self.video_path = ""
         self.force_path = ""
+        self._specs = []
+        self._last_spec_index = 0
         self.plots = []
         self.worker = None
         self._swap = False
@@ -369,46 +385,58 @@ class MainWindow(QMainWindow):
         g.addWidget(bf, 0, 1)
         self.lbl_force = QLabel("—")
         g.addWidget(self.lbl_force, 0, 2)
-        g.addWidget(QLabel("Площадь сечения, мм²:"), 1, 0)
+        g.addWidget(QLabel("Образец из файла силы:"), 1, 0)
+        self.cb_specimen = QComboBox()
+        self.cb_specimen.setFixedWidth(240)
+        self.cb_specimen.setEnabled(False)
+        self.cb_specimen.setToolTip("Если в файле силы несколько записей (серия "
+                                   "образцов), здесь появится список — выберите тот "
+                                   "образец, который снят на видео.")
+        g.addWidget(self.cb_specimen, 1, 1)
+        self.lbl_spec_info = QLabel("—")
+        self.lbl_spec_info.setStyleSheet("color:#888;")
+        g.addWidget(self.lbl_spec_info, 1, 2, 1, 2)
+        self.cb_specimen.currentIndexChanged.connect(self._show_spec_info)
+        g.addWidget(QLabel("Площадь сечения, мм²:"), 2, 0)
         self.ed_area = QLineEdit("900")
         self.ed_area.setFixedWidth(110)
-        g.addWidget(self.ed_area, 1, 1)
-        g.addWidget(QLabel("Масштаб, мм/px (опц.):"), 1, 2)
+        g.addWidget(self.ed_area, 2, 1)
+        g.addWidget(QLabel("Масштаб, мм/px (опц.):"), 2, 2)
         self.ed_mmpp = QLineEdit("")
         self.ed_mmpp.setFixedWidth(110)
-        g.addWidget(self.ed_mmpp, 1, 3)
+        g.addWidget(self.ed_mmpp, 2, 3)
         self.rb_win_stress = QRadioButton("Окно по долям σmax (например 0.1,0.5 — в духе ISRM):")
         self.rb_win_strain = QRadioButton("Окно по деформации (доли ед.):")
         self.rb_win_stress.setChecked(True)
-        g.addWidget(self.rb_win_stress, 2, 0)
+        g.addWidget(self.rb_win_stress, 3, 0)
         self.ed_fit_stress = QLineEdit("0.1,0.5")
         self.ed_fit_stress.setFixedWidth(110)
-        g.addWidget(self.ed_fit_stress, 2, 1)
-        g.addWidget(self.rb_win_strain, 3, 0)
+        g.addWidget(self.ed_fit_stress, 3, 1)
+        g.addWidget(self.rb_win_strain, 4, 0)
         self.ed_fit_min = QLineEdit("0.0002")
         self.ed_fit_max = QLineEdit("0.002")
         self.ed_fit_min.setFixedWidth(110)
         self.ed_fit_max.setFixedWidth(110)
-        g.addWidget(self.ed_fit_min, 3, 1)
-        g.addWidget(self.ed_fit_max, 3, 2)
-        g.addWidget(QLabel("Сглаживание (кадров):"), 4, 0)
+        g.addWidget(self.ed_fit_min, 4, 1)
+        g.addWidget(self.ed_fit_max, 4, 2)
+        g.addWidget(QLabel("Сглаживание (кадров):"), 5, 0)
         self.ed_smooth = QLineEdit("5")
         self.ed_smooth.setFixedWidth(110)
-        g.addWidget(self.ed_smooth, 4, 1)
-        g.addWidget(QLabel("Нагружение на видео начинается с, с:"), 5, 0)
+        g.addWidget(self.ed_smooth, 5, 1)
+        g.addWidget(QLabel("Нагружение на видео начинается с, с:"), 6, 0)
         self.ed_sync = QLineEdit("0")
         self.ed_sync.setFixedWidth(110)
-        g.addWidget(self.ed_sync, 5, 1)
-        g.addWidget(QLabel("Обрабатывать видео, с (от–до; пусто = весь):"), 6, 0)
+        g.addWidget(self.ed_sync, 6, 1)
+        g.addWidget(QLabel("Обрабатывать видео, с (от–до; пусто = весь):"), 7, 0)
         self.ed_start = QLineEdit("")
         self.ed_start.setFixedWidth(110)
-        g.addWidget(self.ed_start, 6, 1)
+        g.addWidget(self.ed_start, 7, 1)
         self.ed_end = QLineEdit("")
         self.ed_end.setFixedWidth(110)
-        g.addWidget(self.ed_end, 6, 2)
-        g.addWidget(QLabel("Объект / материал:"), 7, 0)
+        g.addWidget(self.ed_end, 7, 2)
+        g.addWidget(QLabel("Объект / материал:"), 8, 0)
         self.ed_obj = QLineEdit("")
-        g.addWidget(self.ed_obj, 7, 1)
+        g.addWidget(self.ed_obj, 8, 1)
         self.ed_obj.setToolTip("Попадёт в шапку протокола Word (например: «Гранит Нигрозеро 4, №2»)")
         self.ed_sync.setToolTip("Если видео включили НЕ одновременно с нагружением: укажите "
                                 "секунду ВИДЕО, на которой началось нагружение (там, где в "
@@ -640,19 +668,63 @@ class MainWindow(QMainWindow):
 
     def _pick_force(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Выберите CSV силы", "",
-            "CSV (*.csv *.txt);;Все файлы (*)")
+            self, "Выберите файл силы", "",
+            "Файл силы (*.csv *.txt *.xlsx *.xlsm);;CSV/TXT (*.csv *.txt);;"
+            "Excel (*.xlsx *.xlsm);;Все файлы (*)")
         if not path:
             return
         self.force_path = path
         label = os.path.basename(path)
+        self._specs = []
+        self._last_spec_index = 0
+        cb = self.cb_specimen
+        cb.blockSignals(True)
+        cb.clear()
+        cb.setEnabled(False)
+        self.lbl_spec_info.setText("—")
+        cb.blockSignals(False)
         try:
-            t, P = ve.read_force_csv(path, 30.0)
+            specs = ve.list_specimens(path)
+        except SystemExit as e:
+            self.lbl_force.setText(label + "  (%s)" % str(e).strip())
+            self.lbl_force.setStyleSheet("color:#eee;")
+            return
+        except Exception as e:
+            self.lbl_force.setText(label + "  (не удалось прочитать: %s)" % e)
+            self.lbl_force.setStyleSheet("color:#eee;")
+            return
+        if len(specs) > 1:
+            self._specs = specs
+            cb.blockSignals(True)
+            for it in specs:
+                cb.addItem("%s — %d точек, пик %.4g Н (%.1f с)"
+                           % (it["label"], it["n_points"], it["f_max"], it["t_peak"]))
+            idx = min(self._last_spec_index, len(specs) - 1)
+            cb.setCurrentIndex(idx)
+            cb.blockSignals(False)
+            cb.setEnabled(True)
+            self._show_spec_info(idx)
+            t, P = ve.read_force_csv(path, 30.0, specimen=idx)
             label += "  (%.1f с, %d точек)" % (t.max() - t.min(), len(t))
-        except (SystemExit, Exception):
-            pass
+        else:
+            try:
+                t, P = ve.read_force_csv(path, 30.0)
+                label += "  (%.1f с, %d точек)" % (t.max() - t.min(), len(t))
+            except (SystemExit, Exception):
+                pass
         self.lbl_force.setText(label)
         self.lbl_force.setStyleSheet("color:#eee;")
+
+    def _show_spec_info(self, idx):
+        if not (0 <= idx < len(self._specs)):
+            self.lbl_spec_info.setText("—")
+            return
+        it = self._specs[idx]
+        self.lbl_spec_info.setText(
+            "точек: %d · время %.1f–%.1f с · сила %.3g–%.3g Н · пик при %.2f с"
+            % (it["n_points"], it["t_min"], it["t_max"],
+               it["f_min"], it["f_max"], it["t_peak"]))
+        self._last_spec_index = idx
 
     def _pick_outdir(self):
         d = QFileDialog.getExistingDirectory(self, "Папка результатов",
@@ -730,6 +802,11 @@ class MainWindow(QMainWindow):
              "fit_min": fit_min, "fit_max": fit_max,
              "smooth": max(1, smooth), "outdir": outdir,
              "sync": sync, "start": start_s, "end": end_s}
+        if force and self.cb_specimen.isEnabled() and self.cb_specimen.count() > 1:
+            idx = self.cb_specimen.currentIndex()
+            p["specimen"] = idx
+            if 0 <= idx < len(self._specs):
+                p["specimen_label"] = self._specs[idx]["label"]
         try:
             margin = int(self.ed_margin.text())
             thresh = float(self.ed_thresh.text().replace(",", "."))
@@ -869,6 +946,7 @@ class MainWindow(QMainWindow):
                 "subset": self.ed_subset.text(), "margin": self.ed_margin.text(),
                 "thresh": self.ed_thresh.text(), "adapt": self.ed_adapt.text(),
                 "outdir": self.ed_outdir.text(), "auto_open": self.cb_open.isChecked(),
+                "spec_index": self._last_spec_index,
             }
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -901,6 +979,7 @@ class MainWindow(QMainWindow):
             self.ed_adapt.setText(d.get("adapt", "0.0"))
             self.ed_outdir.setText(d.get("outdir", self.ed_outdir.text()))
             self.cb_open.setChecked(bool(d.get("auto_open", True)))
+            self._last_spec_index = int(d.get("spec_index", 0) or 0)
         except Exception:
             self._mode_changed()
 

@@ -985,6 +985,12 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    # В замороженной сборке (exe): если первый аргумент — подкоманда CLI,
+    # запускаем консольную версию вместо GUI (GUI и так без консоли).
+    cli_cmds = {"demo", "demo-speckle", "specimens", "setup", "run", "speckle"}
+    if getattr(sys, "frozen", False) and len(sys.argv) > 1 and sys.argv[1] in cli_cmds:
+        ve.main()
+        return 0
     app = QApplication(sys.argv)
     app.setApplicationName("Видеоэкстензометр")
     win = MainWindow()

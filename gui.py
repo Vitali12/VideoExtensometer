@@ -106,6 +106,18 @@ R² падает); слишком низко — заметнее шумы да�
 указать). Поля «Обрабатывать видео, с» позволяют пропустить служебную
 карточку в начале и мусор в конце, не редактируя ролик.
 
+КАРТА ПОЛЯ КАЖДЫЕ, с (0 — ВЫКЛ)
+Нагрузка распределяется по грани неравномерно: эксцентриситет плит, смятие у
+торцов, изгиб образца. Каждые N секунд сохраняется мгновенное состояние всей
+сетки патчей, и по нему строится карта осевой деформации по поверхности
+(сжатие — тёплые цвета). Итог: анимация <префикс>_field.avi, папка с кадрами
+карт, CSV метрик и график неравномерности во времени. Метрики: CV — разброс
+деформации по узлам (коэффициент вариации); перекос — наклон деформации по
+ширине (изгиб/эксцентриситет, 0 = идеально); торцы/центр — превышение
+деформации у верхней и нижней трети над серединой (смятие у плит > 0).
+Трекинг по-прежнему идёт по всем кадрам — N задаёт только частоту СНИМКОВ.
+Рекомендуется 1 с: при 2–3 мин нагружения это 120–180 снимков.
+
 ОБРАЗЕЦ ИЗ ФАЙЛА СИЛЫ
 Если файл силы содержит несколько записей — серию образцов рядом
 (триплеты «Время/Сила/Ход» с номерами, как в выгрузках пресса) или друг
@@ -241,10 +253,14 @@ class Worker(QThread):
         plots = []
         if p["mode"] == "speckle":
             print("Спекл-режим: трекинг %dx%d патчей…" % (p["nx"], p["ny"]))
-            rows, fps, stats = ve.track_speckle(p["video"], p["zone"], p["nx"], p["ny"],
-                                                p["subset"], p["margin"], p["thresh"],
-                                                p["adapt"], progress=self._report,
-                                                start_s=p["start"], end_s=p["end"])
+            map_interval = float(p.get("map", 0.0) or 0.0)
+            map_dir = (prefix + "_field") if map_interval > 0 else None
+            rows, stats, fps, field = ve.track_speckle(p["video"], p["zone"], p["nx"], p["ny"],
+                                                       p["subset"], p["margin"], p["thresh"],
+                                                       p["adapt"], progress=self._report,
+                                                       start_s=p["start"], end_s=p["end"],
+                                                       map_interval_s=(map_interval or None),
+                                                       map_dir=map_dir)
             ve.smooth_strain_rows(rows, p["smooth"])
             csv_path = prefix + "_speckle.csv"
             plot = prefix + "_strain.png"
@@ -284,13 +300,30 @@ class Worker(QThread):
                           % (nu["nu"], nu["R2"]))
             else:
                 print("Сила не задана — считалась только деформация.")
+            fsum = None
+            if field is not None:
+                stress_by_frame = None
+                if p["force"]:
+                    stress_by_frame = {r["frame"]: s for r, s in zip(rows, stress)}
+                fsum = ve.write_field_outputs(prefix, field,
+                                              stress_by_frame=stress_by_frame,
+                                              mm_per_px=(p["mmpp"] or None))
+                print("")
+                print("===== Карта поля нагружения =====")
+                print("Снимков: %d (каждые %.1f с)" % (fsum["n_snaps"], fsum["interval_s"]))
+                print("Анимация: %s" % fsum["animation"])
+                print("Кадры карт: %s" % fsum["map_dir"])
+                print("Метрики равномерности: %s" % fsum["metrics_csv"])
+                print("График неравномерности: %s" % fsum["uniformity_plot"])
+                plots.append(fsum["uniformity_plot"])
             try:
                 ve.write_summary(prefix + "_summary.json",
                                  {"video": p["video"], "zone": p["zone"],
                                   "n_frames": len(rows), "fps": fps,
                                   "force_file": os.path.basename(p["force"]),
                                   "force_specimen": p.get("specimen_label"),
-                                  "results_csv": csv_path, "modulus": fit})
+                                  "results_csv": csv_path, "modulus": fit,
+                                  "field_map": fsum})
             except Exception:
                 pass
         else:
@@ -437,6 +470,15 @@ class MainWindow(QMainWindow):
         g.addWidget(QLabel("Объект / материал:"), 8, 0)
         self.ed_obj = QLineEdit("")
         g.addWidget(self.ed_obj, 8, 1)
+        g.addWidget(QLabel("Карта поля каждые, с (0 — выкл):"), 9, 0)
+        self.ed_map = QLineEdit("1")
+        self.ed_map.setFixedWidth(110)
+        g.addWidget(self.ed_map, 9, 1)
+        self.ed_map.setToolTip("Карта поля нагружения: каждые N секунд сохраняется мгновенное "
+                               "состояние сетки патчей. Итог: анимация <префикс>_field.avi, "
+                               "папка с кадрами карт, CSV метрик равномерности (CV, перекос, "
+                               "смятие у торцов) и график метрик во времени. "
+                               "Рекомендуется 1 с (при 3-мин нагружении ~180 снимков).")
         self.ed_obj.setToolTip("Попадёт в шапку протокола Word (например: «Гранит Нигрозеро 4, №2»)")
         self.ed_sync.setToolTip("Если видео включили НЕ одновременно с нагружением: укажите "
                                 "секунду ВИДЕО, на которой началось нагружение (там, где в "
@@ -794,10 +836,16 @@ class MainWindow(QMainWindow):
                 raise ValueError("«Обрабатывать видео до» — число секунд.")
         if start_s is not None and end_s is not None and end_s <= start_s:
             raise ValueError("Конец диапазона должен быть больше начала.")
+        try:
+            map_int = float(self.ed_map.text().replace(",", "."))
+        except ValueError:
+            raise ValueError("«Карта поля каждые, с» — число секунд (0 — выключено).")
+        if map_int < 0:
+            raise ValueError("«Карта поля каждые, с» не может быть отрицательной.")
         outdir = self.ed_outdir.text().strip()
         if not outdir:
             raise ValueError("Укажите папку результатов.")
-        p = {"mode": mode, "video": self.video_path, "force": force,
+        p = {"mode": mode, "video": self.video_path, "force": force, "map": map_int,
              "area": area, "mmpp": mmpp, "fit_stress": fit_stress,
              "fit_min": fit_min, "fit_max": fit_max,
              "smooth": max(1, smooth), "outdir": outdir,
@@ -945,6 +993,7 @@ class MainWindow(QMainWindow):
                 "end": self.ed_end.text(), "obj": self.ed_obj.text(),
                 "subset": self.ed_subset.text(), "margin": self.ed_margin.text(),
                 "thresh": self.ed_thresh.text(), "adapt": self.ed_adapt.text(),
+                "map": self.ed_map.text(),
                 "outdir": self.ed_outdir.text(), "auto_open": self.cb_open.isChecked(),
                 "spec_index": self._last_spec_index,
             }
@@ -972,6 +1021,7 @@ class MainWindow(QMainWindow):
             self.ed_start.setText(d.get("start", ""))
             self.ed_end.setText(d.get("end", ""))
             self.ed_obj.setText(d.get("obj", ""))
+            self.ed_map.setText(d.get("map", "1"))
             self.ed_grid.setText(d.get("grid", "8,8"))
             self.ed_subset.setText(d.get("subset", "40"))
             self.ed_margin.setText(d.get("margin", "16"))

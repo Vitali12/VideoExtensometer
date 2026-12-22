@@ -977,7 +977,8 @@ def robust_gradient(A, v, min_pts=8, iters=2):
 
 def track_speckle(video_path, zone, nx=8, ny=8, subset=40, margin=16, thresh=0.5,
                   adapt=0.0, display=False, progress=None, seed_frame=None,
-                  stride=1, start_s=None, end_s=None):
+                  stride=1, start_s=None, end_s=None,
+                  map_interval_s=None, map_dir=None):
     """Спекл-режим: сетка патчей в зоне на грани. Деформации — наклоны
     линейной аппроксимации поля смещений: eps_yy = d(u_y)/dy,
     eps_xx = d(u_x)/dx. Жёсткий сдвиг и малый поворот исключаются сами.
@@ -989,7 +990,10 @@ def track_speckle(video_path, zone, nx=8, ny=8, subset=40, margin=16, thresh=0.5
     stride: обрабатывать каждый stride-й кадр (1 — все; >1 — быстрый
     диагностический прогон).
     start_s/end_s: диапазон обработки в секундах видео (None — весь ролик);
-    служебная заставка в начале просто не попадает в диапазон."""
+    служебная заставка в начале просто не попадает в диапазон.
+    map_interval_s: карта поля нагружения — каждые N секунд сохранять мгновенный
+    снимок сетки (позиции всех патчей) + фоновый кадр зоны в map_dir; из них
+    дальше строятся карты распределения деформаций (write_field_outputs)."""
     if nx < 2 or ny < 2:
         sys.exit("Сетка минимум 2x2 патчей.")
     cap = open_capture(video_path)
@@ -1041,6 +1045,15 @@ def track_speckle(video_path, zone, nx=8, ny=8, subset=40, margin=16, thresh=0.5
     cx0 = cy0 = None
     corr_hist = []
     valid_hist = []
+    field = None
+    snap_every = 0
+    if map_interval_s and float(map_interval_s) > 0 and nx >= 3 and ny >= 3:
+        snap_every = max(1, int(round(float(map_interval_s) * fps)))
+        if map_dir:
+            os.makedirs(map_dir, exist_ok=True)
+        field = {"zone": [zx, zy, zw, zh], "nx": nx, "ny": ny, "fps": float(fps),
+                 "map_interval_s": float(map_interval_s), "snaps": []}
+        print("Карта поля: снимок сетки каждые %.1f с" % float(map_interval_s))
     i = seed
     while True:
         ok, frame = cap.read()
@@ -1112,6 +1125,24 @@ def track_speckle(video_path, zone, nx=8, ny=8, subset=40, margin=16, thresh=0.5
                      "corr_mean": float(corrs.mean()), "corr_min": float(corrs.min())})
         corr_hist.append(corrs.copy())
         valid_hist.append(good.astype(np.float64))
+        if field is not None:
+            due = (not field["snaps"]) or ((i - field["snaps"][-1]["frame"]) >= snap_every)
+            if due:
+                bg_path = None
+                if map_dir:
+                    crop = clamp_crop(frame, zx, zy, zw, zh)
+                    if crop.size == 0:
+                        crop = gray[zy:zy + zh, zx:zx + zw]
+                    if crop.size:
+                        scale = min(1.0, 640.0 / max(1, crop.shape[1]))
+                        if scale < 1.0:
+                            crop = cv2.resize(crop, None, fx=scale, fy=scale,
+                                               interpolation=cv2.INTER_AREA)
+                        bg_path = os.path.join(map_dir, "bg_%04d.jpg" % len(field["snaps"]))
+                        cv2.imwrite(bg_path, crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                field["snaps"].append({"frame": i, "time_s": i / fps,
+                                       "cx": cx_list.copy(), "cy": cy_list.copy(),
+                                       "good": good.copy(), "bg": bg_path})
         span = max(1.0, ((stop - seed) if stop is not None else (total - seed)))
         if progress is not None and span > 0:
             progress(min(1.0, (i - seed + 1) / span))
@@ -1145,7 +1176,15 @@ def track_speckle(video_path, zone, nx=8, ny=8, subset=40, margin=16, thresh=0.5
         subset_stats.append({"id": idx, "cx0": float(cx0[idx]), "cy0": float(cy0[idx]),
                              "corr_mean": float(corr_arr[:, idx].mean()),
                              "valid_frac": float(valid_arr[:, idx].mean())})
-    return rows, float(fps), subset_stats
+    if field is not None:
+        if not field["snaps"]:
+            field = None
+        else:
+            field["cx0"] = cx0.copy()
+            field["cy0"] = cy0.copy()
+            if map_dir:
+                field["map_dir"] = os.path.abspath(map_dir)
+    return rows, subset_stats, float(fps), field
 
 
 def write_speckle_csv(rows, path):
@@ -1217,6 +1256,273 @@ def estimate_speckle(gray, roi=None):
             "diam_p75": float(np.percentile(diam, 75)),
             "diam_max": float(diam.max()),
             "coverage": cover, "bg": bg, "fg": fg, "contrast": bg - fg}
+
+
+
+# ------------------------- карта поля нагружения ---------------------------
+
+def _field_neighbor_lists(nx, ny, radius):
+    """Соседи узла сетки (квадрат радиуса radius в узлах)."""
+    nb = []
+    for j in range(ny):
+        for k in range(nx):
+            lst = []
+            for jj in range(max(0, j - radius), min(ny, j + radius + 1)):
+                for kk in range(max(0, k - radius), min(nx, k + radius + 1)):
+                    lst.append(jj * nx + kk)
+            nb.append(lst)
+    return nb
+
+
+def field_local_maps(field, radius=1, min_pts=5):
+    """Локальные деформации по узлам сетки для каждого снимка поля.
+
+    Для каждого узла по соседям (окно radius x radius узлов, только патчи с
+    достоверной корреляцией) строится плоскость смещений: наклон по вертикали —
+    осевая деформация, по горизонтали — поперечная. Сжатие даёт e_ax > 0.
+    Возвращает список dict: frame, time_s, bg, e_ax (ny x nx), e_xx (ny x nx).
+    """
+    nx, ny = field["nx"], field["ny"]
+    cx0, cy0 = np.asarray(field["cx0"]), np.asarray(field["cy0"])
+    nb = _field_neighbor_lists(nx, ny, radius)
+    out = []
+    for snap in field["snaps"]:
+        ux = snap["cx"] - cx0
+        uy = snap["cy"] - cy0
+        good = snap["good"]
+        e_ax = np.full((ny, nx), np.nan)
+        e_xx = np.full((ny, nx), np.nan)
+        for j in range(ny):
+            for k in range(nx):
+                lst = [q for q in nb[j * nx + k] if good[q]]
+                if len(lst) < min_pts:
+                    continue
+                X = np.column_stack([cy0[lst], cx0[lst], np.ones(len(lst))])
+                sy = robust_gradient(X, uy[lst], min_pts=min_pts)
+                sx = robust_gradient(X, ux[lst], min_pts=min_pts)
+                if sy is not None:
+                    e_ax[j, k] = -float(sy[0])
+                if sx is not None:
+                    e_xx[j, k] = float(sx[1])
+        out.append({"frame": snap["frame"], "time_s": snap["time_s"],
+                    "bg": snap.get("bg"), "e_ax": e_ax, "e_xx": e_xx})
+    return out
+
+
+def field_metrics(m, cx0, cy0, nx, ny):
+    """Метрики равномерности нагружения для одной карты (e_ax: сжатие > 0).
+
+    e_ax_mean — средняя осевая деформация; cv — коэффициент вариации по узлам;
+    tilt — относительный перекос по ширине (наклон e_ax по нормированному x,
+    делённый на среднее; >0 — правая сторона сжата сильнее); thirds — средние
+    по третям высоты [верх, середина, низ]; edge_excess — относительное
+    превышение деформации у торцов над серединой (смятие у плит)."""
+    e = m["e_ax"]
+    v = e[np.isfinite(e)]
+    nan = float("nan")
+    r = {"frame": m["frame"], "time_s": m["time_s"], "n_nodes": int(v.size)}
+    if v.size < 4:
+        r.update({"e_ax_mean": nan, "cv": nan, "tilt": nan, "edge_excess": nan})
+        r["thirds"] = [nan, nan, nan]
+        return r
+    e_mean = float(v.mean())
+    r["e_ax_mean"] = e_mean
+    r["cv"] = float(v.std() / abs(e_mean)) if abs(e_mean) > 1e-12 else nan
+    xs = ((np.asarray(cx0).reshape(ny, nx) - float(np.mean(cx0)))
+          / max(1e-9, float(np.ptp(cx0))))
+    fin = np.isfinite(e)
+    if int(fin.sum()) >= 4:
+        A = np.column_stack([xs[fin], np.ones(int(fin.sum()))])
+        sol, _, _, _ = np.linalg.lstsq(A, e[fin], rcond=None)
+        r["tilt"] = float(sol[0] / e_mean) if abs(e_mean) > 1e-12 else nan
+    else:
+        r["tilt"] = nan
+    n3 = max(1, ny // 3)
+    top = e[:n3, :]
+    mid = e[n3:ny - n3, :] if ny - n3 > n3 else e[n3 // 2: n3 // 2 + 1, :]
+    bot = e[ny - n3:, :]
+    thirds = []
+    for band in (top, mid, bot):
+        thirds.append(float(np.nanmean(band)) if np.isfinite(band).any() else nan)
+    r["thirds"] = thirds
+    if all(np.isfinite(thirds)) and abs(thirds[1]) > 1e-12:
+        r["edge_excess"] = float(((thirds[0] + thirds[2]) / 2.0 - thirds[1])
+                                 / abs(thirds[1]))
+    else:
+        r["edge_excess"] = float("nan")
+    return r
+
+
+def _field_common_scale(maps):
+    """Общая шкала цвета для всех кадров анимации (в процентах)."""
+    vals = []
+    for m in maps:
+        v = m["e_ax"][np.isfinite(m["e_ax"])]
+        if v.size:
+            vals.append(v)
+    if not vals:
+        return 0.0, 1.0
+    allv = np.concatenate(vals) * 100.0
+    vmax = float(np.percentile(np.abs(allv), 99.0))
+    vmax = max(vmax, 1e-3)
+    med = float(np.median(allv))
+    vmin = 0.0 if med >= 0 else -vmax
+    return vmin, vmax
+
+
+def write_field_outputs(prefix, field, stress_by_frame=None, mm_per_px=None):
+    """Построить все выдачи карты поля: PNG-кадры, анимация .avi, CSV метрик,
+    график неравномерности во времени. Возвращает dict-сводку."""
+    import glob
+    zx, zy, zw, zh = field["zone"]
+    nx, ny = field["nx"], field["ny"]
+    cx0 = np.asarray(field["cx0"]).reshape(ny, nx)
+    cy0 = np.asarray(field["cy0"]).reshape(ny, nx)
+    maps = field_local_maps(field)
+    if not maps:
+        sys.exit("Карта поля: снимков нет.")
+    metrics = [field_metrics(m, field["cx0"], field["cy0"], nx, ny) for m in maps]
+    out_dir = field.get("map_dir") or (prefix + "_field")
+    os.makedirs(out_dir, exist_ok=True)
+    vmin, vmax = _field_common_scale(maps)
+
+    # --- PNG-кадры карты ---
+    png_paths = []
+    for si, (m, met) in enumerate(zip(maps, metrics)):
+        fig = plt.figure(figsize=(10.0, 5.8), dpi=110)
+        gs = fig.add_gridspec(2, 2, width_ratios=[1.4, 1.0], hspace=0.42, wspace=0.30)
+        ax = fig.add_subplot(gs[:, 0])
+        bg = None
+        if m.get("bg") and os.path.exists(m["bg"]):
+            bg = cv2.cvtColor(cv2.imread(m["bg"]), cv2.COLOR_BGR2RGB)
+        if bg is not None:
+            ax.imshow(bg, extent=[0, zw, zh, 0], cmap="gray")
+        else:
+            ax.set_facecolor("0.85")
+        pc = ax.pcolormesh(cx0 - zx, cy0 - zy, 100.0 * m["e_ax"],
+                           cmap="turbo", alpha=0.55, vmin=vmin, vmax=vmax,
+                           shading="nearest")
+        ax.set_xlim(0, zw); ax.set_ylim(zh, 0)
+        ax.set_xticks([]); ax.set_yticks([])
+        unit = "мм" if mm_per_px else "px"
+        ax.set_xlabel("ширина зоны, %s" % unit)
+        ax.set_ylabel("высота зоны, %s" % unit)
+        sig_txt = ""
+        if stress_by_frame and m["frame"] in stress_by_frame \
+                and np.isfinite(stress_by_frame[m["frame"]]):
+            sig_txt = ", σ = %.1f МПа" % stress_by_frame[m["frame"]]
+        ttl = ("t = %.1f с%s\nε осевая = %.3f %%" % (m["time_s"], sig_txt, 100.0 * met["e_ax_mean"]))
+        if np.isfinite(met.get("tilt", float("nan"))):
+            ttl += ", перекос %.2f" % met["tilt"]
+        if np.isfinite(met.get("edge_excess", float("nan"))):
+            ttl += ", торцы/центр %.2f" % met["edge_excess"]
+        ax.set_title(ttl, fontsize=9)
+        cb = fig.colorbar(pc, ax=ax, fraction=0.046, pad=0.03)
+        cb.set_label("осевая деформация, %", fontsize=9)
+        # правая верхняя: профиль по высоте (трети)
+        ax2 = fig.add_subplot(gs[0, 1])
+        rows = np.nanmean(100.0 * m["e_ax"], axis=1)
+        ys = np.arange(ny) + 0.5
+        ax2.plot(rows, ys, ".-", color="#1f77b4")
+        ax2.set_ylim(ny, 0)
+        ax2.set_title("деформация по высоте", fontsize=9)
+        ax2.set_xlabel("ε, %", fontsize=9); ax2.set_ylabel("ряд (верх→низ)", fontsize=9)
+        ax2.tick_params(labelsize=8); ax2.grid(True, alpha=0.3)
+        # правая нижняя: профиль по ширине (перекос)
+        ax3 = fig.add_subplot(gs[1, 1])
+        cols = np.nanmean(100.0 * m["e_ax"], axis=0)
+        ax3.plot(np.arange(nx) + 0.5, cols, ".-", color="#d62728")
+        ax3.set_title("деформация по ширине (изгиб)", fontsize=9)
+        ax3.set_xlabel("столбец (лево→право)", fontsize=9)
+        ax3.set_ylabel("ε, %", fontsize=9)
+        ax3.tick_params(labelsize=8); ax3.grid(True, alpha=0.3)
+        fig.suptitle("Карта поля нагружения — снимок %d/%d" % (si + 1, len(maps)), fontsize=10)
+        p = os.path.join(out_dir, "map_%04d.png" % si)
+        fig.savefig(p); plt.close(fig)
+        png_paths.append(p)
+
+    # --- анимация (MJPG .avi) ---
+    interval = field.get("map_interval_s") or 1.0
+    anim_fps = max(1, int(round(1.0 / max(0.2, float(interval)))))
+    anim_path = prefix + "_field.avi"
+    img0 = cv2.imread(png_paths[0])
+    wr = cv2.VideoWriter(anim_path, cv2.VideoWriter_fourcc(*"MJPG"),
+                         anim_fps, (img0.shape[1], img0.shape[0]))
+    if not wr.isOpened():
+        root, _ = os.path.splitext(anim_path)
+        anim_path = root + ".avi"
+        wr = cv2.VideoWriter(anim_path, cv2.VideoWriter_fourcc(*"MJPG"),
+                             anim_fps, (img0.shape[1], img0.shape[0]))
+    for p in png_paths:
+        wr.write(cv2.imread(p))
+    wr.release()
+
+    # --- CSV метрик ---
+    csv_path = prefix + "_field_metrics.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["frame", "time_s", "sigma_MPa", "e_axial_mean_pct", "cv",
+                    "tilt_rel", "edge_excess", "e_top_pct", "e_mid_pct",
+                    "e_bot_pct", "n_nodes"])
+        for m, met in zip(maps, metrics):
+            sig = ""
+            if stress_by_frame and m["frame"] in stress_by_frame:
+                sv = stress_by_frame[m["frame"]]
+                sig = "%.4f" % sv if np.isfinite(sv) else ""
+            th = met.get("thirds", [float("nan")] * 3)
+            def pct(x):
+                return "%.6f" % (100.0 * x) if np.isfinite(x) else ""
+            w.writerow([m["frame"], "%.3f" % m["time_s"], sig,
+                        pct(met.get("e_ax_mean", float("nan"))),
+                        "%.4f" % met["cv"] if np.isfinite(met.get("cv", float("nan"))) else "",
+                        "%.4f" % met["tilt"] if np.isfinite(met.get("tilt", float("nan"))) else "",
+                        "%.4f" % met["edge_excess"] if np.isfinite(met.get("edge_excess", float("nan"))) else "",
+                        pct(th[0]), pct(th[1]), pct(th[2]), met["n_nodes"]])
+
+    # --- график метрик во времени ---
+    plot_path = prefix + "_field_uniformity.png"
+    ts = [m["time_s"] for m in maps]
+    em = [100.0 * met.get("e_ax_mean", float("nan")) for met in metrics]
+    cv = [met.get("cv", float("nan")) for met in metrics]
+    tl = [met.get("tilt", float("nan")) for met in metrics]
+    ex = [met.get("edge_excess", float("nan")) for met in metrics]
+    fig, axes = plt.subplots(2, 2, figsize=(10, 6.5), dpi=150)
+    ax = axes[0][0]
+    ax.plot(ts, em, color="#1f77b4", lw=1.5)
+    ax.set_ylabel("средняя осевая ε, %")
+    sig_seq = [stress_by_frame.get(m["frame"], float("nan")) if stress_by_frame else float("nan")
+               for m in maps]
+    if stress_by_frame and np.any(np.isfinite(sig_seq)):
+        ax2 = ax.twinx()
+        ax2.plot(ts, sig_seq, color="#7f7f7f", lw=1.0, ls="--", label="σ")
+        ax2.set_ylabel("σ, МПа", color="#7f7f7f")
+    ax.set_title("деформация и напряжение")
+    ax.grid(True, alpha=0.3)
+    ax = axes[0][1]
+    ax.plot(ts, cv, color="#ff7f0e", lw=1.5)
+    ax.set_ylabel("коэф. вариации ε по поверхности")
+    ax.set_title("неравномерность (CV)")
+    ax.grid(True, alpha=0.3)
+    ax = axes[1][0]
+    ax.plot(ts, tl, color="#d62728", lw=1.5)
+    ax.axhline(0, color="k", lw=0.5)
+    ax.set_ylabel("перекос (наклон ε по ширине / среднее)")
+    ax.set_title("асимметрия изгиба")
+    ax.grid(True, alpha=0.3)
+    ax = axes[1][1]
+    ax.plot(ts, ex, color="#2ca02c", lw=1.5)
+    ax.axhline(0, color="k", lw=1)
+    ax.set_ylabel("(торцы − центр) / центр")
+    ax.set_title("смятие у торцов")
+    ax.set_xlabel("время, с")
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(plot_path)
+    plt.close(fig)
+
+    return {"n_snaps": len(maps), "map_dir": os.path.abspath(out_dir),
+            "animation": anim_path, "metrics_csv": csv_path,
+            "uniformity_plot": plot_path, "interval_s": field.get("map_interval_s")}
 
 
 def write_summary(path, summary):
@@ -1562,10 +1868,13 @@ def cmd_speckle(args):
         nx, ny = [int(v) for v in args.grid.split(",")]
     except ValueError:
         sys.exit("--grid формат nx,ny (например 8,8)")
-    rows, fps, subset_stats = track_speckle(
+    map_interval = float(getattr(args, "map", 0.0) or 0.0)
+    map_dir = args.out_prefix + "_field" if map_interval > 0 else None
+    rows, subset_stats, fps, field = track_speckle(
         args.video, zone, nx, ny, args.subset, args.margin, args.thresh, args.adapt,
         args.display, start_s=getattr(args, "start", None),
-        end_s=getattr(args, "end", None))
+        end_s=getattr(args, "end", None),
+        map_interval_s=(map_interval or None), map_dir=map_dir)
     smooth_strain_rows(rows, args.smooth)
     prefix = args.out_prefix
     csv_path = prefix + "_speckle.csv"
@@ -1615,6 +1924,21 @@ def cmd_speckle(args):
                   % (nu["nu"], nu["R2"], nu["n_points"]))
         else:
             print("Коэффициент Пуассона не посчитан — мало точек на окне.")
+    if field is not None:
+        stress_by_frame = None
+        if stress is not None:
+            stress_by_frame = {r["frame"]: s for r, s in zip(rows, stress)}
+        fsum = write_field_outputs(prefix, field,
+                                   stress_by_frame=stress_by_frame,
+                                   mm_per_px=args.mm_per_px)
+        summary["field_map"] = fsum
+        print("")
+        print("===== Карта поля нагружения =====")
+        print("Снимков: %d (каждые %.1f с)" % (fsum["n_snaps"], fsum["interval_s"]))
+        print("Анимация: %s" % fsum["animation"])
+        print("Кадры карт: %s" % fsum["map_dir"])
+        print("Метрики: %s" % fsum["metrics_csv"])
+        print("График неравномерности: %s" % fsum["uniformity_plot"])
     js = prefix + "_summary.json"
     write_summary(js, summary)
     print("Сводка: %s" % js)
@@ -1690,8 +2014,8 @@ def cmd_demo_speckle(args):
         for (i, t, ey, ex) in truth:
             w.writerow(["%.4f" % t, "%.1f" % (-ey * E_REF * A0)])
 
-    rows, fps, subset_stats = track_speckle(video_path, zone, NX, NY, SUBSET,
-                                            margin=12, thresh=0.5, adapt=0.0)
+    rows, subset_stats, fps, _field = track_speckle(video_path, zone, NX, NY, SUBSET,
+                                                    margin=12, thresh=0.5, adapt=0.0)
     smooth_strain_rows(rows, 5)
 
     n = min(len(rows), len(truth))
@@ -1825,6 +2149,10 @@ def main():
                      help="начало обрабатываемого диапазона видео, с")
     psk.add_argument("--end", type=float, default=None,
                      help="конец обрабатываемого диапазона видео, с")
+    psk.add_argument("--map", type=float, default=0.0,
+                     help="карта поля нагружения: снимок каждые N секунд (0 — выкл); "
+                          "итог: анимация <префикс>_field.avi, папка <префикс>_field, "
+                          "CSV метрик равномерности")
     psk.set_defaults(func=cmd_speckle)
 
     args = p.parse_args()

@@ -1370,7 +1370,37 @@ def _field_common_scale(maps):
     return vmin, vmax
 
 
-def write_field_outputs(prefix, field, stress_by_frame=None, mm_per_px=None):
+def smooth_field_render(arr, radius):
+    """Сглаживание карты деформаций ТОЛЬКО для отрисовки (радиус в узлах сетки).
+
+    NaN-устойчивое взвешенное усреднение по окну (2*radius+1)x(2*radius+1)
+    узлов, вес убывает с расстоянием. Узлы без данных остаются NaN, если
+    вокруг нет ни одного достоверного соседа. Применяется после расчёта
+    метрик — сами метрики (CV, перекос, торцы/центр) не сглаживаются."""
+    r = int(radius)
+    if r <= 0 or not np.isfinite(arr).any():
+        return arr
+    ny, nx = arr.shape
+    out = np.full_like(arr, np.nan, dtype=float)
+    for j in range(ny):
+        for k in range(nx):
+            num = 0.0
+            den = 0.0
+            for jj in range(max(0, j - r), min(ny, j + r + 1)):
+                for kk in range(max(0, k - r), min(nx, k + r + 1)):
+                    v = arr[jj, kk]
+                    if not np.isfinite(v):
+                        continue
+                    w = 1.0 / (1.0 + (jj - j) ** 2 + (kk - k) ** 2)
+                    num += w * v
+                    den += w
+            if den > 0.0:
+                out[j, k] = num / den
+    return out
+
+
+def write_field_outputs(prefix, field, stress_by_frame=None, mm_per_px=None,
+                        field_smooth=0):
     """Построить все выдачи карты поля: PNG-кадры, анимация .avi, CSV метрик,
     график неравномерности во времени. Возвращает dict-сводку."""
     import glob
@@ -1382,6 +1412,10 @@ def write_field_outputs(prefix, field, stress_by_frame=None, mm_per_px=None):
     if not maps:
         sys.exit("Карта поля: снимков нет.")
     metrics = [field_metrics(m, field["cx0"], field["cy0"], nx, ny) for m in maps]
+    if field_smooth and int(field_smooth) > 0:
+        fs = int(field_smooth)
+        maps = [dict(m, e_ax=smooth_field_render(m["e_ax"], fs),
+                     e_xx=smooth_field_render(m["e_xx"], fs)) for m in maps]
     out_dir = field.get("map_dir") or (prefix + "_field")
     os.makedirs(out_dir, exist_ok=True)
     vmin, vmax = _field_common_scale(maps)
@@ -1930,7 +1964,8 @@ def cmd_speckle(args):
             stress_by_frame = {r["frame"]: s for r, s in zip(rows, stress)}
         fsum = write_field_outputs(prefix, field,
                                    stress_by_frame=stress_by_frame,
-                                   mm_per_px=args.mm_per_px)
+                                   mm_per_px=args.mm_per_px,
+                                   field_smooth=getattr(args, "field_smooth", 0))
         summary["field_map"] = fsum
         print("")
         print("===== Карта поля нагружения =====")
@@ -1938,6 +1973,9 @@ def cmd_speckle(args):
         print("Анимация: %s" % fsum["animation"])
         print("Кадры карт: %s" % fsum["map_dir"])
         print("Метрики: %s" % fsum["metrics_csv"])
+        if getattr(args, "field_smooth", 0):
+            print("Отрисовка карт сглажена (радиус %d узлов); метрики не сглаживались."
+                  % args.field_smooth)
         print("График неравномерности: %s" % fsum["uniformity_plot"])
     js = prefix + "_summary.json"
     write_summary(js, summary)
@@ -2153,6 +2191,9 @@ def main():
                      help="карта поля нагружения: снимок каждые N секунд (0 — выкл); "
                           "итог: анимация <префикс>_field.avi, папка <префикс>_field, "
                           "CSV метрик равномерности")
+    psk.add_argument("--field-smooth", type=int, default=0,
+                     help="сглаживание карт поля при отрисовке, радиус в узлах сетки "
+                          "(0 — выкл; 1–2 достаточно; сами метрики не сглаживаются)")
     psk.set_defaults(func=cmd_speckle)
 
     args = p.parse_args()

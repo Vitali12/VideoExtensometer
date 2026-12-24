@@ -307,7 +307,8 @@ class Worker(QThread):
                     stress_by_frame = {r["frame"]: s for r, s in zip(rows, stress)}
                 fsum = ve.write_field_outputs(prefix, field,
                                               stress_by_frame=stress_by_frame,
-                                              mm_per_px=(p["mmpp"] or None))
+                                              mm_per_px=(p["mmpp"] or None),
+                                              field_smooth=p.get("fsmooth", 0))
                 print("")
                 print("===== Карта поля нагружения =====")
                 print("Снимков: %d (каждые %.1f с)" % (fsum["n_snaps"], fsum["interval_s"]))
@@ -479,6 +480,13 @@ class MainWindow(QMainWindow):
                                "папка с кадрами карт, CSV метрик равномерности (CV, перекос, "
                                "смятие у торцов) и график метрик во времени. "
                                "Рекомендуется 1 с (при 3-мин нагружении ~180 снимков).")
+        g.addWidget(QLabel("Сглаживание карты, узлы:"), 9, 2)
+        self.ed_fsmooth = QLineEdit("1")
+        self.ed_fsmooth.setFixedWidth(110)
+        g.addWidget(self.ed_fsmooth, 9, 3)
+        self.ed_fsmooth.setToolTip("Сглаживание карт поля ТОЛЬКО при отрисовке: радиус в "
+                                   "узлах сетки (0 — выкл, 1–2 обычно достаточно). Метрики "
+                                   "равномерности считаются без сглаживания.")
         self.ed_obj.setToolTip("Попадёт в шапку протокола Word (например: «Гранит Нигрозеро 4, №2»)")
         self.ed_sync.setToolTip("Если видео включили НЕ одновременно с нагружением: укажите "
                                 "секунду ВИДЕО, на которой началось нагружение (там, где в "
@@ -838,14 +846,17 @@ class MainWindow(QMainWindow):
             raise ValueError("Конец диапазона должен быть больше начала.")
         try:
             map_int = float(self.ed_map.text().replace(",", "."))
+            fsmooth = int(self.ed_fsmooth.text() or "0")
         except ValueError:
-            raise ValueError("«Карта поля каждые, с» — число секунд (0 — выключено).")
-        if map_int < 0:
-            raise ValueError("«Карта поля каждые, с» не может быть отрицательной.")
+            raise ValueError("«Карта поля каждые, с» — число секунд (0 — выключено); "
+                             "«Сглаживание карты» — целое число узлов (0 — выключено).")
+        if map_int < 0 or fsmooth < 0:
+            raise ValueError("«Карта поля каждые, с» и «Сглаживание карты» не могут быть отрицательными.")
         outdir = self.ed_outdir.text().strip()
         if not outdir:
             raise ValueError("Укажите папку результатов.")
         p = {"mode": mode, "video": self.video_path, "force": force, "map": map_int,
+             "fsmooth": fsmooth,
              "area": area, "mmpp": mmpp, "fit_stress": fit_stress,
              "fit_min": fit_min, "fit_max": fit_max,
              "smooth": max(1, smooth), "outdir": outdir,
@@ -993,7 +1004,7 @@ class MainWindow(QMainWindow):
                 "end": self.ed_end.text(), "obj": self.ed_obj.text(),
                 "subset": self.ed_subset.text(), "margin": self.ed_margin.text(),
                 "thresh": self.ed_thresh.text(), "adapt": self.ed_adapt.text(),
-                "map": self.ed_map.text(),
+                "map": self.ed_map.text(), "fsmooth": self.ed_fsmooth.text(),
                 "outdir": self.ed_outdir.text(), "auto_open": self.cb_open.isChecked(),
                 "spec_index": self._last_spec_index,
             }
@@ -1022,6 +1033,7 @@ class MainWindow(QMainWindow):
             self.ed_end.setText(d.get("end", ""))
             self.ed_obj.setText(d.get("obj", ""))
             self.ed_map.setText(d.get("map", "1"))
+            self.ed_fsmooth.setText(d.get("fsmooth", "1"))
             self.ed_grid.setText(d.get("grid", "8,8"))
             self.ed_subset.setText(d.get("subset", "40"))
             self.ed_margin.setText(d.get("margin", "16"))
